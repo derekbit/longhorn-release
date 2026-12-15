@@ -1,0 +1,407 @@
+name: Mirror images
+
+# Mirror CSI sidecar and support-bundle-kit images to docker.io/longhornio and
+# sign the mirrored images with keyless Cosign. Only the images whose tag is
+# given are mirrored.
+on:
+  workflow_dispatch:
+    inputs:
+      csi-attacher:
+        description: "csi-attacher tag (registry.k8s.io/sig-storage/csi-attacher), ex: v4.10.0"
+        required: false
+        default: ""
+      csi-provisioner:
+        description: "csi-provisioner tag (registry.k8s.io/sig-storage/csi-provisioner), ex: v5.3.0"
+        required: false
+        default: ""
+      csi-resizer:
+        description: "csi-resizer tag (registry.k8s.io/sig-storage/csi-resizer), ex: v1.14.0"
+        required: false
+        default: ""
+      csi-snapshotter:
+        description: "csi-snapshotter tag (registry.k8s.io/sig-storage/csi-snapshotter), ex: v8.3.0"
+        required: false
+        default: ""
+      csi-node-driver-registrar:
+        description: "csi-node-driver-registrar tag (registry.k8s.io/sig-storage/csi-node-driver-registrar), ex: v2.14.0"
+        required: false
+        default: ""
+      livenessprobe:
+        description: "livenessprobe tag (registry.k8s.io/sig-storage/livenessprobe), ex: v2.16.0"
+        required: false
+        default: ""
+      support-bundle-kit:
+        description: "support-bundle-kit tag (docker.io/rancher/support-bundle-kit), ex: v0.0.60"
+        required: false
+        default: ""
+      overwrite:
+        description: "Overwrite a destination tag that already points to a different image"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEST_REPO_PREFIX: docker.io/longhornio
+
+jobs:
+  prepare:
+    name: Prepare image list
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+      has_images: ${{ steps.images.outputs.has_images }}
+    steps:
+    - id: images
+      name: Collect images to mirror
+      env:
+        CSI_ATTACHER: ${{ inputs['csi-attacher'] }}
+        CSI_PROVISIONER: ${{ inputs['csi-provisioner'] }}
+        CSI_RESIZER: ${{ inputs['csi-resizer'] }}
+        CSI_SNAPSHOTTER: ${{ inputs['csi-snapshotter'] }}
+        CSI_NODE_DRIVER_REGISTRAR: ${{ inputs['csi-node-driver-registrar'] }}
+        LIVENESSPROBE: ${{ inputs['livenessprobe'] }}
+        SUPPORT_BUNDLE_KIT: ${{ inputs['support-bundle-kit'] }}
+      run: |
+        set -euo pipefail
+
+        images='[]'
+
+        # Expected signer of the images promoted to registry.k8s.io.
+        K8S_SIGNER_IDENTITY="krel-trust@k8s-releng-prod.iam.gserviceaccount.com"
+        K8S_SIGNER_ISSUER="https://accounts.google.com"
+
+        # add_image NAME SOURCE_REPO TAG [SIGNER_IDENTITY SIGNER_ISSUER]
+        #
+        # SIGNER_IDENTITY and SIGNER_ISSUER are the expected Cosign keyless
+        # signer of the source image: the source must be signed by it, or it
+        # is not mirrored. Leave them empty only for a source that is not
+        # signed upstream; it is then mirrored with a warning.
+        add_image() {
+          local name="$1"
+          local source_repo="$2"
+          local tag="$3"
+          local signer_identity="${4:-}"
+          local signer_issuer="${5:-}"
+
+          # Trim surrounding whitespace; an empty tag means "do not mirror".
+          tag="${tag#"${tag%%[![:space:]]*}"}"
+          tag="${tag%"${tag##*[![:space:]]}"}"
+          if [[ -z "${tag}" ]]; then
+            return 0
+          fi
+
+          if [[ ! "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid tag '${tag}' for ${name}" >&2
+            exit 1
+          fi
+
+          images=$(jq -c \
+            --arg name "${name}" \
+            --arg source "${source_repo}:${tag}" \
+            --arg destination "${DEST_REPO_PREFIX}/${name}:${tag}" \
+            --arg signer_identity "${signer_identity}" \
+            --arg signer_issuer "${signer_issuer}" \
+            '. + [{name: $name, source: $source, destination: $destination, signer_identity: $signer_identity, signer_issuer: $signer_issuer}]' <<<"${images}")
+        }
+
+        add_image csi-attacher              registry.k8s.io/sig-storage/csi-attacher              "${CSI_ATTACHER}"              "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        add_image csi-provisioner           registry.k8s.io/sig-storage/csi-provisioner           "${CSI_PROVISIONER}"           "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        add_image csi-resizer               registry.k8s.io/sig-storage/csi-resizer               "${CSI_RESIZER}"               "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        add_image csi-snapshotter           registry.k8s.io/sig-storage/csi-snapshotter           "${CSI_SNAPSHOTTER}"           "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        add_image csi-node-driver-registrar registry.k8s.io/sig-storage/csi-node-driver-registrar "${CSI_NODE_DRIVER_REGISTRAR}" "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        add_image livenessprobe             registry.k8s.io/sig-storage/livenessprobe             "${LIVENESSPROBE}"             "${K8S_SIGNER_IDENTITY}" "${K8S_SIGNER_ISSUER}"
+        # rancher/support-bundle-kit is not signed upstream.
+        add_image support-bundle-kit        docker.io/rancher/support-bundle-kit                  "${SUPPORT_BUNDLE_KIT}"
+
+        if [[ "$(jq 'length' <<<"${images}")" -eq 0 ]]; then
+          echo "No image tag is given; nothing to mirror."
+          echo "has_images=false" >>"$GITHUB_OUTPUT"
+        else
+          echo "has_images=true" >>"$GITHUB_OUTPUT"
+        fi
+        echo "images=${images}" >>"$GITHUB_OUTPUT"
+
+        jq -r '.[] | "\(.source) => \(.destination)"' <<<"${images}"
+
+  mirror:
+    name: Mirror and sign ${{ matrix.image.name }}
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: ${{ needs.prepare.outputs.has_images == 'true' && github.repository == 'longhorn/release' }}
+    permissions:
+      contents: read
+      id-token: write # keyless signing with GitHub Actions OIDC
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.prepare.outputs.images) }}
+    env:
+      SOURCE: ${{ matrix.image.source }}
+      DESTINATION: ${{ matrix.image.destination }}
+    steps:
+    - name: Install Cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+    - name: Install Skopeo
+      run: |
+        if ! command -v skopeo >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+        fi
+        skopeo --version
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+
+    # Pin the source image by digest: the upstream signature is verified,
+    # and the image is copied and signed, by this digest.
+    - id: source
+      name: Resolve source digest
+      run: |
+        set -euo pipefail
+
+        manifest=$(mktemp)
+        for attempt in 1 2 3; do
+          if skopeo inspect --raw "docker://${SOURCE}" >"${manifest}"; then
+            break
+          fi
+
+          if [[ "${attempt}" == 3 ]]; then
+            echo "Failed to inspect ${SOURCE}" >&2
+            exit 1
+          fi
+
+          sleep 10
+        done
+
+        digest="sha256:$(sha256sum "${manifest}" | awk '{print $1}')"
+        echo "Source ${SOURCE}@${digest}"
+        echo "digest=${digest}" >>"$GITHUB_OUTPUT"
+
+    # Verify the upstream signature before mirroring. A source with a
+    # configured signer must be signed by it; only a source without a
+    # configured signer may be unsigned, and is mirrored with a warning.
+    - id: upstream
+      name: Verify upstream signature
+      env:
+        SOURCE_DIGEST: ${{ steps.source.outputs.digest }}
+        SIGNER_IDENTITY: ${{ matrix.image.signer_identity }}
+        SIGNER_ISSUER: ${{ matrix.image.signer_issuer }}
+      run: |
+        set -euo pipefail
+
+        source_ref="${SOURCE%:*}@${SOURCE_DIGEST}"
+        if [[ -n "${SIGNER_IDENTITY}" ]]; then
+          identity_args=(--certificate-identity "${SIGNER_IDENTITY}" --certificate-oidc-issuer "${SIGNER_ISSUER}")
+        else
+          # No signer is known for this source: only find out whether it is
+          # signed at all.
+          identity_args=(--certificate-identity-regexp '.*' --certificate-oidc-issuer-regexp '.*')
+        fi
+
+        err=$(mktemp)
+        for attempt in 1 2 3; do
+          if cosign verify "${identity_args[@]}" "${source_ref}" >/dev/null 2>"${err}"; then
+            if [[ -z "${SIGNER_IDENTITY}" ]]; then
+              echo "${source_ref} is signed upstream, but no expected signer is configured for ${SOURCE%:*}." >&2
+              echo "Add its signer identity and issuer to this workflow to verify the signature." >&2
+              exit 1
+            fi
+            echo "Verified the upstream signature of ${source_ref} by ${SIGNER_IDENTITY}"
+            echo "status=verified" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The source has no signature at all.
+          if grep -qF 'no signatures found' "${err}"; then
+            if [[ -n "${SIGNER_IDENTITY}" ]]; then
+              echo "${source_ref} is not signed, but it must be signed by ${SIGNER_IDENTITY}" >&2
+              exit 1
+            fi
+            echo "::warning::${source_ref} is not signed upstream; mirroring it without verifying an upstream signature"
+            echo "status=unsigned" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The source is signed, but by an unexpected identity or the
+          # signature is invalid.
+          if grep -qF 'no matching signatures' "${err}"; then
+            cat "${err}" >&2
+            echo "Failed to verify the upstream signature of ${source_ref}" >&2
+            exit 1
+          fi
+
+          if [[ "${attempt}" == 3 ]]; then
+            cat "${err}" >&2
+            echo "Failed to verify the upstream signature of ${source_ref}" >&2
+            exit 1
+          fi
+
+          sleep 10
+        done
+
+    # Copy the whole multi-arch image index and keep its digest, so the
+    # mirrored image is byte-for-byte the upstream image.
+    - id: mirror
+      name: Mirror image
+      env:
+        SOURCE_DIGEST: ${{ steps.source.outputs.digest }}
+        OVERWRITE: ${{ inputs.overwrite }}
+      run: |
+        set -euo pipefail
+
+        # manifest_digest REF: print the digest of the top-level manifest of
+        # REF, print nothing if REF does not exist, and fail on other errors.
+        manifest_digest() {
+          local ref="$1"
+          local manifest err
+          manifest=$(mktemp)
+          err=$(mktemp)
+
+          for attempt in 1 2 3; do
+            if skopeo inspect --raw "docker://${ref}" >"${manifest}" 2>"${err}"; then
+              echo "sha256:$(sha256sum "${manifest}" | awk '{print $1}')"
+              return 0
+            fi
+
+            if grep -qiE 'manifest unknown|not found|name unknown' "${err}"; then
+              return 0
+            fi
+
+            if [[ "${attempt}" == 3 ]]; then
+              cat "${err}" >&2
+              echo "Failed to inspect ${ref}" >&2
+              return 1
+            fi
+
+            sleep 10
+          done
+        }
+
+        source_digest="${SOURCE_DIGEST}"
+        if [[ ! "${source_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "Invalid source digest '${source_digest}'" >&2
+          exit 1
+        fi
+
+        dest_digest=$(manifest_digest "${DESTINATION}")
+        if [[ "${dest_digest}" == "${source_digest}" ]]; then
+          echo "Unchanged: ${DESTINATION} already points to ${source_digest}"
+          status="unchanged"
+        else
+          if [[ -n "${dest_digest}" ]]; then
+            if [[ "${OVERWRITE}" != "true" ]]; then
+              echo "${DESTINATION} already exists with a different digest ${dest_digest}." >&2
+              echo "Rerun with 'overwrite' enabled to replace it with ${source_digest}." >&2
+              exit 1
+            fi
+            echo "Overwriting ${DESTINATION} (${dest_digest} => ${source_digest})"
+            status="overwritten"
+          else
+            status="mirrored"
+          fi
+
+          # Copy by digest so the tag cannot move between inspect and copy.
+          skopeo copy \
+            --multi-arch all \
+            --preserve-digests \
+            --retry-times 3 \
+            "docker://${SOURCE%:*}@${source_digest}" \
+            "docker://${DESTINATION}"
+
+          dest_digest=$(manifest_digest "${DESTINATION}")
+          if [[ "${dest_digest}" != "${source_digest}" ]]; then
+            echo "Digest mismatch after copy: ${DESTINATION} is ${dest_digest}, expected ${source_digest}" >&2
+            exit 1
+          fi
+          echo "Mirrored ${SOURCE} => ${DESTINATION}@${source_digest}"
+        fi
+
+        echo "digest=${source_digest}" >>"$GITHUB_OUTPUT"
+        echo "status=${status}" >>"$GITHUB_OUTPUT"
+
+    # Sign the mirrored image index by digest with keyless Cosign, following
+    # longhorn/csi-attacher.
+    - id: sign
+      name: Sign image
+      env:
+        DIGEST: ${{ steps.mirror.outputs.digest }}
+        IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "Invalid image digest '${DIGEST}'; refusing to sign" >&2
+          exit 1
+        fi
+
+        image_ref="${DESTINATION%:*}@${DIGEST}"
+        echo "image_ref=${image_ref}" >>"$GITHUB_OUTPUT"
+
+        # Do not add another signature when this workflow already signed it,
+        # e.g. on a rerun.
+        if cosign verify \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+          --certificate-identity "${IDENTITY}" \
+          "${image_ref}" >/dev/null 2>&1; then
+          echo "${image_ref} is already signed by ${IDENTITY}"
+          exit 0
+        fi
+
+        for attempt in 1 2 3; do
+          if cosign sign \
+            --oidc-provider=github-actions \
+            --yes \
+            "${image_ref}"; then
+            break
+          fi
+
+          if [[ "${attempt}" == 3 ]]; then
+            echo "Failed to sign ${image_ref}" >&2
+            exit 1
+          fi
+
+          sleep 10
+        done
+
+    - name: Verify image signature
+      env:
+        IMAGE_REF: ${{ steps.sign.outputs.image_ref }}
+        IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+        STATUS: ${{ steps.mirror.outputs.status }}
+        UPSTREAM: ${{ steps.upstream.outputs.status }}
+      # Docker Hub lists a new OCI referrer only after a delay, so cosign
+      # reports "no signatures found" until the signature shows up: retry
+      # for up to about 3 minutes.
+      run: |
+        for attempt in $(seq 1 12); do
+          if cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "${IDENTITY}" \
+            "${IMAGE_REF}" >/dev/null; then
+            echo "Signed and verified ${IMAGE_REF}"
+            echo "- \`${DESTINATION}\` (\`${IMAGE_REF#*@}\`): ${STATUS}, upstream signature ${UPSTREAM}, signed and verified" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [[ "${attempt}" == 12 ]]; then
+            echo "Failed to verify the signature of ${IMAGE_REF}" >&2
+            exit 1
+          fi
+
+          sleep 15
+        done

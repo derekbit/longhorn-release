@@ -5,6 +5,7 @@ Additionally, it also supports some extra repository and CI operations.
 
 * [Release Process](#release-process)
 * [Create a Release](#create-a-release)
+* [Mirror Images](#mirror-images)
 
 ## Release Process
 
@@ -62,3 +63,31 @@ Check [the workflow file](.github/workflows/release-preview.yml) to understand t
 Run the `Release - Sprint` workflow by providing the following parameters. This will be set to automatically run on a (bi)weekly cadence.
 
 Check [the workflow file](.github/workflows/release-sprint.yml) to understand the detailed steps.
+
+## Mirror Images
+
+Run the `Mirror images` workflow to mirror CSI sidecar and support-bundle-kit images to `docker.io/longhornio`. Fill in the tag of each image to mirror; an image whose tag is left empty is skipped.
+
+| Parameter                   | Source                                                  | Destination                                      |
+| --------------------------- | ------------------------------------------------------- | ------------------------------------------------ |
+| `csi-attacher`              | `registry.k8s.io/sig-storage/csi-attacher`              | `docker.io/longhornio/csi-attacher`              |
+| `csi-provisioner`           | `registry.k8s.io/sig-storage/csi-provisioner`           | `docker.io/longhornio/csi-provisioner`           |
+| `csi-resizer`               | `registry.k8s.io/sig-storage/csi-resizer`               | `docker.io/longhornio/csi-resizer`               |
+| `csi-snapshotter`           | `registry.k8s.io/sig-storage/csi-snapshotter`           | `docker.io/longhornio/csi-snapshotter`           |
+| `csi-node-driver-registrar` | `registry.k8s.io/sig-storage/csi-node-driver-registrar` | `docker.io/longhornio/csi-node-driver-registrar` |
+| `livenessprobe`             | `registry.k8s.io/sig-storage/livenessprobe`             | `docker.io/longhornio/livenessprobe`             |
+| `support-bundle-kit`        | `docker.io/rancher/support-bundle-kit`                  | `docker.io/longhornio/support-bundle-kit`        |
+
+Before mirroring, the workflow verifies the upstream signature of the source image: the `registry.k8s.io` images must be signed by `krel-trust@k8s-releng-prod.iam.gserviceaccount.com`, or they are not mirrored. `rancher/support-bundle-kit` is not signed upstream, so it is mirrored with a warning; if it becomes signed, it is not mirrored until its signer is configured in the workflow.
+
+The workflow copies the whole multi-arch image index and keeps its digest. If the destination tag already points to the same digest, the copy is skipped; if it points to a different digest, the workflow fails unless `overwrite` is enabled.
+
+Each mirrored image index is signed with [Cosign](https://docs.sigstore.dev/cosign/) keyless signing using the GitHub Actions OIDC identity of the workflow. Verify a mirrored image with cosign v3.1.0 or later:
+
+```bash
+cosign verify docker.io/longhornio/csi-attacher:${TAG} \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/longhorn/release/.github/workflows/mirror-images.yml@refs/heads/main"
+```
+
+Check [the workflow file](.github/workflows/mirror-images.yml) to understand the detailed steps.
